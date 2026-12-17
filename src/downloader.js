@@ -3,14 +3,18 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { config } from './config.js';
-import { mapYtDlpError, UserFacingError } from './errors.js';
+import { confirmGone, mapYtDlpError, UserFacingError } from './errors.js';
+
+// Ни один файл не вырастет больше этого, даже если YouTube не сказал размер заранее:
+// диск общего сервера не забьётся.
+const MAX_FILE_BYTES = (config.maxFilesizeMb + 200) * 1024 * 1024;
 
 // Низкий приоритет CPU/диска: сервер общий с боевыми VPN-ботами, им приоритет важнее.
 function run(bin, args, { timeoutMs, maxBuffer = 8 * 1024 * 1024 } = {}) {
   return new Promise((resolve) => {
     execFile(
       'nice',
-      ['-n', '15', 'ionice', '-c', '3', bin, ...args],
+      ['-n', '15', 'ionice', '-c', '3', 'prlimit', `--fsize=${MAX_FILE_BYTES}`, bin, ...args],
       { timeout: timeoutMs, maxBuffer, windowsHide: true },
       (error, stdout, stderr) => {
         resolve({ error, stdout: stdout || '', stderr: stderr || '', killed: Boolean(error && error.killed) });
@@ -21,7 +25,7 @@ function run(bin, args, { timeoutMs, maxBuffer = 8 * 1024 * 1024 } = {}) {
 
 async function findFile(jobDir, extRegex) {
   const entries = await fs.readdir(jobDir);
-  const found = entries.find((f) => extRegex.test(f));
+  const found = entries.find((f) => extRegex.test(f) && !/\.f[\w-]+\.\w+$/.test(f)); // media.f401.mp4 — дорожка без пары
   return found ? path.join(jobDir, found) : null;
 }
 
@@ -51,7 +55,7 @@ async function readTitleFromInfoJson(jobDir) {
     const raw = await fs.readFile(path.join(jobDir, 'media.info.json'), 'utf8');
     const info = JSON.parse(raw);
     const title = (info.title || info.fulltitle || '').trim();
-    return title ? title.slice(0, 200) : undefined;
+    return title ? [...title].slice(0, 200).join('') : undefined; // по символам: не рвём эмодзи
   } catch {
     return undefined;
   }
@@ -70,6 +74,7 @@ export async function downloadYouTube(url, opts = {}) {
   const common = [
     '--max-filesize', `${config.maxFilesizeMb}M`,
     '--no-playlist',
+    '--match-filters', '!is_live', // прямой эфир качался бы, пока не выйдет время
     '--no-warnings',
     '--no-progress',
     '--socket-timeout', '30',
@@ -78,32 +83,47 @@ export async function downloadYouTube(url, opts = {}) {
     '--write-info-json',
   ];
 
+  // Запасной вариант — потоковые форматы без известного размера: берём не выше 720p,
+  // а жёсткий потолок на файл ставит prlimit в run().
+  const unsized = `[filesize<?${config.maxFilesizeMb}M][height<=?720]`;
   const args = opts.audioOnly
     ? ['-f', 'ba/b', '-x', '--audio-format', 'mp3', '--audio-quality', '2', ...common, '--', url]
     : [
+        // Качество больше лимита не берём никогда (иначе качали бы гигабайты впустую и забили диск).
         // Лучшее качество, укладывающееся в лимит; предпочитаем h264+mp4, чтобы Telegram
         // показывал превью и проигрывал видео сразу, не требуя перекодирования на клиенте.
-        '-f', `bv*[filesize<${config.maxFilesizeMb}M][ext=mp4]+ba[ext=m4a]/b[filesize<${config.maxFilesizeMb}M]/bv*+ba/b`,
+        '-f', `bv*[filesize<${config.maxFilesizeMb}M][ext=mp4]+ba[ext=m4a]/b[filesize<${config.maxFilesizeMb}M]/bv*${unsized}+ba/b${unsized}`,
         '-S', 'res,ext:mp4:m4a',
         '--merge-output-format', 'mp4',
         ...common,
         '--', url,
       ];
 
-  const { error, stderr } = await run(config.ytdlpPath, args, { timeoutMs: config.downloadTimeoutSec * 1000 });
+  const deadline = Date.now() + config.downloadTimeoutSec * 1000;
+  const attempt = () => run(config.ytdlpPath, args, { timeoutMs: Math.max(1000, deadline - Date.now()) });
+  let { error, stdout, stderr } = await attempt();
+  if (error && !error.killed && /HTTP Error 403/.test(stderr)) {
+    // YouTube иногда отказывает случайно: тот же ролик со второго раза скачивается.
+    console.error('[downloader] 403 от YouTube, пробую ещё раз:', url);
+    await new Promise((r) => setTimeout(r, 5000));
+    ({ error, stdout, stderr } = await attempt());
+  }
 
   if (error) {
     await cleanupJob(jobDir);
     if (error.killed || error.signal === 'SIGTERM') {
-      throw new UserFacingError('⏱️ Скачивание заняло слишком много времени и было прервано.');
+      throw new UserFacingError(`⏱️ Видео не успело скачаться за ${Math.round(config.downloadTimeoutSec / 60)} минут, загрузка остановлена.`);
     }
     if (error.code === 'ENOENT') {
       console.error('[downloader] yt-dlp не найден по пути:', config.ytdlpPath);
-      throw new UserFacingError('🔧 Технические неполадки на сервере. Попробуйте позже.', { alertAdmin: true });
+      throw new UserFacingError('🔧 Сбой в самом боте, с видео всё в порядке. Автор уже знает, попробуй позже.', { alertAdmin: true });
     }
     console.error('[downloader] yt-dlp stderr:', stderr.slice(0, 2000));
-    throw mapYtDlpError(stderr);
+    throw await confirmGone(mapYtDlpError(stderr), url);
   }
+
+  // «Слишком большой» и «прямой эфир» yt-dlp пишет в stdout и выходит без ошибки.
+  const said = stderr + stdout.split('\n').filter((l) => /max-filesize|does not pass filter/.test(l)).join('\n');
 
   const title = await readTitleFromInfoJson(jobDir);
 
@@ -111,7 +131,7 @@ export async function downloadYouTube(url, opts = {}) {
     const filePath = await findFile(jobDir, /\.mp3$/i);
     if (!filePath) {
       await cleanupJob(jobDir);
-      throw mapYtDlpError(stderr || 'no audio');
+      throw mapYtDlpError(said);
     }
     return { type: 'audio', filePath, jobDir, title };
   }
@@ -119,8 +139,13 @@ export async function downloadYouTube(url, opts = {}) {
   const filePath = await findFile(jobDir, /\.(mp4|mov|webm|mkv)$/i);
   if (!filePath) {
     await cleanupJob(jobDir);
-    console.error('[downloader] Файл не найден после загрузки. stderr:', stderr.slice(0, 1000));
-    throw mapYtDlpError(stderr || 'no video formats');
+    console.error('[downloader] Файл не найден после загрузки. yt-dlp:', said.slice(0, 1000));
+    throw mapYtDlpError(said);
+  }
+  // У потоковых форматов размер заранее неизвестен, поэтому смотрим на готовый файл.
+  if ((await fs.stat(filePath)).size > 2000 * 1024 * 1024) {
+    await cleanupJob(jobDir);
+    throw mapYtDlpError('larger than max-filesize');
   }
   const meta = await probeVideo(filePath);
   return { type: 'video', filePath, jobDir, meta, title };

@@ -1,6 +1,7 @@
-// Доступ по запросу: незнакомый человек написал боту → владельцу приходит карточка
+// Кто допущен. Подписчики канала допускаются сразу (см. bot.js). Если подписку проверить
+// нельзя — доступ по запросу: человек написал боту → владельцу приходит карточка
 // с кнопками «Разрешить»/«Отклонить» → решение сохраняется на диске (переживает рестарт).
-// Не открытая регистрация — каждый новый человек утверждается лично, вручную.
+// Отказ и отзыв запоминаются (blocked), чтобы подписка на канал их не отменяла.
 import fs from 'node:fs';
 import path from 'node:path';
 import { config } from './config.js';
@@ -10,9 +11,9 @@ const FILE = path.join(DATA_DIR, 'allowed.json');
 
 function load() {
   try {
-    return JSON.parse(fs.readFileSync(FILE, 'utf8'));
+    return { allowed: [], pending: {}, blocked: [], ...JSON.parse(fs.readFileSync(FILE, 'utf8')) };
   } catch {
-    return { allowed: [], pending: {} };
+    return { allowed: [], pending: {}, blocked: [] };
   }
 }
 function save() {
@@ -28,8 +29,11 @@ export function isAllowed(id) {
 export function isPending(id) {
   return Boolean(state.pending[String(id)]);
 }
-export function pendingOf(id) {
-  return state.pending[String(id)];
+export function isBlocked(id) {
+  return state.blocked.includes(String(id));
+}
+function block(id) {
+  if (!isBlocked(id)) state.blocked.push(String(id));
 }
 export function addPending(id, meta) {
   state.pending[String(id)] = { ...meta, at: Date.now() };
@@ -38,15 +42,18 @@ export function addPending(id, meta) {
 export function approve(id) {
   const s = String(id);
   if (!state.allowed.includes(s)) state.allowed.push(s);
+  state.blocked = state.blocked.filter((x) => x !== s);
   delete state.pending[s];
   save();
 }
 export function deny(id) {
   delete state.pending[String(id)];
+  block(id);
   save();
 }
 export function revoke(id) {
   state.allowed = state.allowed.filter((x) => x !== String(id));
+  block(id);
   save();
 }
 export function listAllowed() {

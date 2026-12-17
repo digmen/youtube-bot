@@ -1,4 +1,3 @@
-import fs from 'node:fs';
 import { Bot, InlineKeyboard, InputFile } from 'grammy';
 import { autoRetry } from '@grammyjs/auto-retry';
 import { config } from './config.js';
@@ -6,26 +5,51 @@ import { extractYouTubeUrl } from './urls.js';
 import { enqueueDownload, queuePosition } from './queue.js';
 import { cleanupJob, downloadYouTube, hasEnoughDisk } from './downloader.js';
 import { UserFacingError } from './errors.js';
-import { addPending, approve, deny, isAllowed, isPending, listAllowed, revoke } from './access.js';
-import { subscriptionGate } from './channel.js';
+import { addPending, approve, deny, isAllowed, isBlocked, isPending, listAllowed, revoke } from './access.js';
+import { checkSubscribed, sendSubscribePrompt, subscriptionGate } from './channel.js';
 import { logUsage, usageStats, usersByActivity } from './usage.js';
 
 export const bot = new Bot(config.botToken, {
-  client: config.telegramApiRoot ? { apiRoot: config.telegramApiRoot } : undefined,
+  // Отправка файла в 1,9 ГБ не укладывается в обычный предел grammY (500 секунд).
+  client: config.telegramApiRoot ? { apiRoot: config.telegramApiRoot, timeoutSeconds: 1800 } : undefined,
 });
 
 bot.api.config.use(autoRetry({ maxRetryAttempts: 3, maxDelaySeconds: 30 }));
 
 // Вход через подписку на канал — раньше доступа: неподписанному не нужна карточка владельцу.
-subscriptionGate(bot);
+// Только личка. 07.12.2026: в личных сообщениях канала боты-админы отвечали друг другу
+// «подпишись на канал» без остановки.
+bot.use((ctx, next) => (ctx.chat && ctx.chat.type !== 'private' ? undefined : next()));
+subscriptionGate(bot, {
+  onSubscribed: (id) => {
+    if (isBlocked(id)) return false;
+    approve(id);
+    return true;
+  },
+});
 
-// Доступ по запросу: чужой человек → карточка владельцу с кнопками, никто не заходит
-// без явного «да» от него (см. access.js). Не открытая регистрация.
+// Подписан на канал → доступ сразу (просьба владельца 17.12.2026). Карточка владельцу
+// остаётся на случай, когда Telegram не дал проверить подписку. Кому владелец отказал
+// или отозвал доступ, тех подписка не возвращает.
 bot.use(async (ctx, next) => {
   const from = ctx.from;
   if (!from) return;
   if (isAllowed(from.id)) return next();
-  if (ctx.callbackQuery) return next(); // allow:/deny: разбираются ниже, там своя проверка на владельца
+  if (ctx.callbackQuery) return next();
+  if (isBlocked(from.id)) {
+    await ctx.reply('🚫 Доступ закрыт автором бота.');
+    return;
+  }
+
+  if (config.channel) {
+    const st = await checkSubscribed(ctx.api, from.id);
+    if (st === 'yes') {
+      approve(from.id);
+      await ctx.reply('✅ Вижу подписку на канал — скачивание разрешено!');
+      return next();
+    }
+    if (st === 'no') return sendSubscribePrompt(ctx);
+  }
 
   if (isPending(from.id)) {
     await ctx.reply('⏳ Запрос уже отправлен автору бота — жди подтверждения.');
@@ -82,9 +106,9 @@ const WELCOME = [
 ].join('\n');
 
 async function alertAdmin(text) {
-  if (!config.adminChatId) return;
+  const to = config.adminChatId || config.ownerId;
   try {
-    await bot.api.sendMessage(config.adminChatId, `⚠️ ${text}`);
+    await bot.api.sendMessage(to, `⚠️ ${text}`);
   } catch (e) {
     console.error('[bot] Не удалось уведомить админа:', e.message);
   }
@@ -141,13 +165,13 @@ function fmtDuration(sec) {
   return `${m}:${String(s).padStart(2, '0')}`;
 }
 
-// Задача целиком (скачать + отправить) не дольше этого: загрузка + 30 минут на отправку
+// Задача целиком (скачать + отправить) не дольше этого: загрузка + 40 минут на отправку
 // большого файла. Иначе одна повисшая отправка держит задачу вечно.
-const JOB_TIMEOUT_MS = (config.downloadTimeoutSec + 1800) * 1000;
+const JOB_TIMEOUT_MS = (config.downloadTimeoutSec + 2400) * 1000;
 
 class JobTimeoutError extends UserFacingError {
   constructor() {
-    super('⏱️ Не получилось отправить файл за отведённое время. Попробуй ещё раз.');
+    super('⏱️ Видео не успело скачаться и отправиться за отведённое время. Попробуй ещё раз.');
     this.name = 'JobTimeoutError';
   }
 }
@@ -179,13 +203,16 @@ async function handleLink(ctx) {
       no_url: '🤷 Не вижу здесь ссылки на YouTube.',
       bad_domain: '🤷 Это не похоже на ссылку YouTube.',
       too_long: '📏 Слишком длинная ссылка.',
+      playlist: '📃 Это плейлист. Я качаю по одному видео: открой нужное и пришли ссылку на него.',
+      channel: '👤 Это не видео, а канал или другая страница YouTube. Пришли ссылку на само видео.',
+      bad_id: '🔗 Ссылка неполная или с ошибкой. Скопируй её ещё раз.',
     }[result.reason];
     await ctx.reply(msg);
     return;
   }
 
   if (!(await hasEnoughDisk())) {
-    await ctx.reply('💾 На сервере кончилось место. Попробуй позже.');
+    await ctx.reply('💾 На сервере бота закончилось место, загрузки на паузе. Автор уже знает, попробуй позже.');
     await alertAdmin('Мало места на диске (youtube-downloader).');
     return;
   }
@@ -202,6 +229,8 @@ async function handleLink(ctx) {
 
     if (job.type === 'audio') {
       await ctx.replyWithAudio(new InputFile(job.filePath), { title: job.title, caption: job.title });
+    } else if (!/\.mp4$/i.test(job.filePath)) {
+      await ctx.replyWithDocument(new InputFile(job.filePath), { caption: job.title });
     } else {
       const caption = [job.title, job.meta.duration ? `⏱ ${fmtDuration(job.meta.duration)}` : null]
         .filter(Boolean)
@@ -221,10 +250,17 @@ async function handleLink(ctx) {
   } catch (e) {
     stats.fail++;
     logUsage({ userId: ctx.from.id, username: ctx.from.username, ok: false, audio: audioOnly });
-    const userMessage = e instanceof UserFacingError ? e.userMessage : '😕 Не получилось скачать это видео.';
-    await ctx.api.editMessageText(status.chat.id, status.message_id, userMessage).catch(() => ctx.reply(userMessage));
-    if (e?.alertAdmin) await alertAdmin(`Ошибка загрузки: ${e.message?.slice(0, 300)}`);
-    if (!(e instanceof UserFacingError)) console.error('[bot] Непредвиденная ошибка:', e);
+    let userMessage = e.userMessage;
+    if (!(e instanceof UserFacingError)) {
+      console.error('[bot] Непредвиденная ошибка:', e);
+      await alertAdmin(`${job ? 'Telegram не принял файл' : 'Сбой бота'}: ${e.message?.slice(0, 300)}\n${result.url}`);
+      userMessage = job
+        ? '📤 Видео скачано, но Telegram не принял файл. Автор уже знает, попробуй ещё раз позже.'
+        : '🔧 Сбой в самом боте, с видео всё в порядке. Автор уже знает, попробуй позже.';
+    } else if (e.alertAdmin) {
+      await alertAdmin(`Проблема загрузки: ${userMessage}\n${result.url}`);
+    }
+    await ctx.api.editMessageText(status.chat.id, status.message_id, userMessage).catch(() => ctx.reply(userMessage).catch(() => {}));
   } finally {
     if (job?.jobDir) await cleanupJob(job.jobDir); // файл всегда удаляем сразу после отправки
   }

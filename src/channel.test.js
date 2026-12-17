@@ -62,15 +62,23 @@ test('владелец бота проходит без проверки', async
   assert.equal(await run(bot, ctx), true);
 });
 
-test('подписанный проходит и запоминается: второй раз Telegram уже не спрашиваем', async () => {
+test('отписался — скачивать нельзя; вернулся — снова можно', async () => {
   const bot = fakeBot();
   subscriptionGate(bot);
-  const a = ctxFor(201, { status: 'member' });
-  assert.equal(await run(bot, a.ctx), true);
+  assert.equal(await run(bot, ctxFor(201).ctx), true);
   assert.equal(hasPassed(201), true);
-  const b = ctxFor(201, { throws: true }); // если бы спросили — упало бы в «unknown» и ушло владельцу
-  assert.equal(await run(bot, b.ctx), true);
-  assert.equal(b.calls.sends.length, 0);
+  const gone = ctxFor(201, { status: 'left' });
+  assert.equal(await run(bot, gone.ctx), false);
+  assert.match(gone.calls.replies[0].text, /отписался/);
+  assert.equal(hasPassed(201), false);
+  assert.equal(await run(bot, ctxFor(201).ctx), true);
+});
+
+test('сбой проверки не отключает того, кто подписан', async () => {
+  const bot = fakeBot();
+  subscriptionGate(bot);
+  assert.equal(await run(bot, ctxFor(201, { throws: true }).ctx), true);
+  assert.equal(hasPassed(201), true);
 });
 
 test('не подписанный остановлен, получает просьбу с кнопками подписки', async () => {

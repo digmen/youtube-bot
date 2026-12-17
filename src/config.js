@@ -31,8 +31,8 @@ export const config = {
   tmpDir: path.resolve(process.env.TMP_DIR?.trim() || './tmp'),
 
   queueConcurrency: num('QUEUE_CONCURRENCY', 1),
-  downloadTimeoutSec: num('DOWNLOAD_TIMEOUT_SEC', 600),
-  minFreeDiskMb: num('MIN_FREE_DISK_MB', 2000),
+  downloadTimeoutSec: num('DOWNLOAD_TIMEOUT_SEC', 900),
+  minFreeDiskMb: num('MIN_FREE_DISK_MB', 5000),
   maxFilesizeMb: num('MAX_FILESIZE_MB', 1900),
 
   // Локальный Bot API (docker, тот же что у video-cutter) — лимит 2 ГБ вместо 50 МБ.
