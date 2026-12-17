@@ -6,7 +6,7 @@ import { enqueueDownload, queuePosition } from './queue.js';
 import { cleanupJob, downloadYouTube, hasEnoughDisk } from './downloader.js';
 import { UserFacingError } from './errors.js';
 import { addPending, approve, deny, isAllowed, isBlocked, isPending, listAllowed, revoke } from './access.js';
-import { checkSubscribed, sendSubscribePrompt, subscriptionGate } from './channel.js';
+import { PROMO, checkSubscribed, sendSubscribePrompt, subscriptionGate } from './channel.js';
 import { logUsage, usageStats, usersByActivity } from './usage.js';
 
 export const bot = new Bot(config.botToken, {
@@ -45,7 +45,9 @@ bot.use(async (ctx, next) => {
     const st = await checkSubscribed(ctx.api, from.id);
     if (st === 'yes') {
       approve(from.id);
-      await ctx.reply('✅ Вижу подписку на канал — скачивание разрешено!');
+      // На /start следом придёт приветствие, реклама уже в нём.
+      const start = ctx.message?.text?.startsWith('/start');
+      await ctx.reply('✅ Вижу подписку на канал — скачивание разрешено!' + (start ? '' : `\n\n${PROMO}`));
       return next();
     }
     if (st === 'no') return sendSubscribePrompt(ctx);
@@ -72,7 +74,7 @@ bot.callbackQuery(/^allow:(\d+)$/, async (ctx) => {
   await ctx.answerCallbackQuery({ text: 'Разрешено' });
   await ctx.editMessageReplyMarkup(undefined).catch(() => {});
   await ctx.editMessageText(`${ctx.callbackQuery.message.text}\n\n✅ Разрешено`).catch(() => {});
-  await bot.api.sendMessage(id, '✅ Доступ открыт! Пришли ссылку на YouTube-видео.').catch(() => {});
+  await bot.api.sendMessage(id, `✅ Доступ открыт! Пришли ссылку на YouTube-видео.\n\n${PROMO}`).catch(() => {});
 });
 
 bot.callbackQuery(/^deny:(\d+)$/, async (ctx) => {
@@ -103,6 +105,8 @@ const WELCOME = [
   '👋 Личный YouTube-загрузчик.',
   '',
   'Пришли ссылку — верну видео файлом. В конце ссылки допиши `audio`, чтобы получить только звук.',
+  '',
+  PROMO,
 ].join('\n');
 
 async function alertAdmin(text) {

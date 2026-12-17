@@ -66,6 +66,9 @@ export const SUBSCRIBE_TEXT = (channel) =>
   `📢 Чтобы пользоваться ботом, подпишись на канал ${channel}.\n\n` +
   'Там я пишу про свои проекты и когда что-то обновляется или ломается. Подписался — жми «Я подписался».';
 
+// Второй бот владельца: показываем каждому новому пользователю (просьба 18.12.2026).
+export const PROMO = '🎵 А видео из TikTok до 1900 МБ качает мой второй бот: @dwl_robot';
+
 export const UNSUBSCRIBED_TEXT = (channel) =>
   `📢 Ты отписался от канала ${channel}, поэтому скачивание закрыто.\n\n` +
   'Подпишись снова и жми «Я подписался» — доступ вернётся сразу.';
@@ -130,6 +133,6 @@ export function subscriptionGate(bot, { onSubscribed } = {}) {
     }
     markPassed(ctx.from.id);
     const open = onSubscribed ? onSubscribed(ctx.from.id) : true;
-    await ctx.reply(open ? '✅ Подписка есть — скачивание разрешено! Пришли ссылку на YouTube-видео.' : '🚫 Доступ закрыт автором бота.');
+    await ctx.reply(open ? `✅ Подписка есть — скачивание разрешено! Пришли ссылку на YouTube-видео.\n\n${PROMO}` : '🚫 Доступ закрыт автором бота.');
   });
 }

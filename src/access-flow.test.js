@@ -90,3 +90,14 @@ test('отозванного подписка не возвращает, «Ра�
   access.approve(4);
   assert.equal(access.isAllowed(4), true);
 });
+
+test('новый пользователь видит второго бота ровно один раз', async () => {
+  status = 'member';
+  const count = (id) => texts(id).split('мой второй бот').length - 1;
+  await say(11, '/start');
+  assert.equal(count(11), 1);
+  await say(12, 'привет');
+  assert.equal(count(12), 1);
+  await press(13, 'subcheck');
+  assert.equal(count(13), 1);
+});
